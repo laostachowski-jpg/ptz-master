@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-VERSION = "9.0.107"   # [v9.0.107 SVER] + S27 arp py3.6, S28 real CPU %
+VERSION = "9.0.110"   # [v9.0.110 SVER] + S34-S37 network diagnostics
 __doc__ = f"""
 #--###========================================================###--#
 # 🎥  Name:         PTZ Master - Professional IP Camera Control
@@ -63,6 +63,21 @@ try:
     RETRY_AVAILABLE = True
 except ImportError:
     RETRY_AVAILABLE = False
+# [v9.0.108 S29-utf8] Python 3.6 does not switch the C/POSIX locale to UTF-8 (3.7+ does), so printing an emoji under
+# cron, systemd, `LANG=C` or some ssh sessions raised UnicodeEncodeError and killed the program. Make stdout/stderr
+# UTF-8 when the locale says otherwise; nothing changes when they already are UTF-8.
+for _name in ("stdout", "stderr"):
+    _stream = getattr(sys, _name, None)
+    if _stream is None or not hasattr(_stream, "buffer"):
+        continue
+    if (getattr(_stream, "encoding", None) or "").lower().replace("-", "").replace("_", "") == "utf8":
+        continue
+    _reconf = getattr(_stream, "reconfigure", None)          # Python 3.7+
+    if _reconf is not None:
+        _reconf(encoding="utf-8", errors="replace")
+    else:
+        import io as _io
+        setattr(sys, _name, _io.TextIOWrapper(_stream.buffer, encoding="utf-8", errors="replace", line_buffering=True))
 # --- Path and logging initialization ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR  = os.path.join(BASE_DIR, "logs")
@@ -278,7 +293,7 @@ _VIDEO_MAGIC_SIGS = [
     (b'OggS', 4, None),
     (b'\x00\x00\x01\xb3', 4, None),
     (b'\x00\x00\x01\xba', 4, None),
-    (b'\x00\x00\x00', 4, lambda h: h[4:8] in (b'ftyp', b'mdat', b'moov')),
+    (b'\x00\x00\x00', 3, lambda h: h[4:8] in (b'ftyp', b'mdat', b'moov')),   # [v9.0.109 S33-mp4-magic] was 4: never matched
 ]
 
 def _has_video_magic(path: str) -> bool:
@@ -1309,6 +1324,29 @@ def check_dependencies() -> None:
             'sus': 'sudo zypper install socat',
             'fed': 'sudo dnf install socat',
         },
+        # [v9.0.109 S31-install] these three are in REQUIRED_OPTIONAL but had no entry, so a missing one was
+        # reported as a bare name with no installation hint
+        'fuser': {
+            'desc': 'Detect busy video devices (psmisc)',
+            'deb': 'sudo apt install psmisc',
+            'arc': 'sudo pacman -S psmisc',
+            'sus': 'sudo zypper install psmisc',
+            'fed': 'sudo dnf install psmisc',
+        },
+        'scanimage': {
+            'desc': 'SANE scanner support',
+            'deb': 'sudo apt install sane-utils',
+            'arc': 'sudo pacman -S sane',
+            'sus': 'sudo zypper install sane-backends',
+            'fed': 'sudo dnf install sane-backends',
+        },
+        'convert': {
+            'desc': 'ImageMagick (scans to PDF/JPG)',
+            'deb': 'sudo apt install imagemagick',
+            'arc': 'sudo pacman -S imagemagick',
+            'sus': 'sudo zypper install ImageMagick',
+            'fed': 'sudo dnf install ImageMagick',
+        },
     }
 
     missing_critical = [c for c in REQUIRED_CRITICAL if not shutil.which(c)]
@@ -1594,6 +1632,7 @@ class Terminal:
 # minutes and is not a utilisation. A daemon thread now samples /proc/stat once a second, so the value is the real
 # recent load (all cores) and does not depend on how often the UI redraws.
 _CPU_STATE = {"pct": None, "thread": None}
+_CPU_LOCK = threading.Lock()                      # [v9.0.109 S32-cpu-lock-def]
 
 
 def _cpu_times():
@@ -1627,10 +1666,11 @@ def get_cpu_usage() -> str:
     available) it falls back to the 1-minute load average expressed in %."""
     try:
         if _CPU_STATE["thread"] is None:
-            import threading
-            t = threading.Thread(target=_cpu_sampler, name="cpu-sampler", daemon=True)
-            _CPU_STATE["thread"] = t
-            t.start()
+            with _CPU_LOCK:                       # [v9.0.109 S32-cpu-lock] check again under the lock
+                if _CPU_STATE["thread"] is None:
+                    t = threading.Thread(target=_cpu_sampler, name="cpu-sampler", daemon=True)
+                    _CPU_STATE["thread"] = t
+                    t.start()
         pct = _CPU_STATE["pct"]
         if pct is None:
             with open('/proc/loadavg', 'r') as f:
@@ -2545,15 +2585,32 @@ class ConfigManager:
 
         tmp = self.filename + ".tmp"
         try:
-            with open(tmp, 'w') as f:
+            # [v9.0.109 S30-config-perm] the file holds camera passwords in plain text: create it 0600 instead of the
+            # umask default (0644 = readable by every local user), like the play_cam env files; the backup follows
+            try:
+                old_mode = os.stat(self.filename).st_mode & 0o777
+            except OSError:
+                old_mode = None
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)              # also when a stale .tmp with other permissions already existed
+            except OSError:
+                pass
+            with os.fdopen(fd, 'w') as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
             if create_backup and os.path.exists(self.filename):
                 backup_name = f"{self.filename}.backup"
                 shutil.copy2(self.filename, backup_name)
+                try:
+                    os.chmod(backup_name, 0o600)
+                except OSError:
+                    pass
                 logger.debug(f"Created backup: {backup_name}")
             os.replace(tmp, self.filename)
+            if old_mode is not None and old_mode & 0o077:
+                logger.info(f"Config permissions tightened {old_mode:03o} -> 600: {self.filename}")
             logger.info(f"Saved configuration to {self.filename}")
             notify("Config saved!")
             return True
@@ -2592,14 +2649,23 @@ class ConfigManager:
 # =============================================================================
 
 class NetworkUtils:
+    # [v9.0.110 S36-prefixes] interfaces that only carry container / VM traffic: a camera is never on them, scanning them just
+    # burns time and makes cameras with a stale address look "local" (a Kubernetes node has 10.244.x.0/24 on cni0/flannel,
+    # Docker has 172.17.0.0/16 on docker0, ...). VPN interfaces (tun/wg/tailscale) are kept: cameras can sit behind them.
+    _VIRTUAL_IF = re.compile(r'^(docker\d*|br-[0-9a-f]{6,}|veth\w*|virbr\d*|cni\d*|flannel[\w.\-]*|cali\w*|kube-\w+|'
+                             r'weave\w*|cilium\w*|lxc\w*|lxdbr\d*|podman\d*|vmnet\d*|vboxnet\d*)$')
+    _VIRTUAL_IF_LOGGED = set()
+
     @staticmethod
     def get_local_prefixes() -> List[str]:
         """[v9.0.92 S1] Wszystkie lokalne /24 (bez 127.*) z `ip -4 addr show`.
         Zrodlo prawdy - `ip route show default` daje tylko JEDEN (moze byc VPN/docker)
-        i to bylo przyczyna fallbacku 192.168.1 w logu z 2026-11-14 09:35:16."""
+        i to bylo przyczyna fallbacku 192.168.1 w logu z 2026-11-14 09:35:16.
+        [v9.0.110 S36] mosty kontenerow/VM sa pomijane (PTZ_SCAN_VIRTUAL=1 wlacza je z powrotem)."""
         prefixes: List[str] = []
         if not shutil.which('ip'):
             return prefixes
+        include_virtual = os.environ.get("PTZ_SCAN_VIRTUAL") == "1"
         try:
             out = subprocess.check_output(
                 ["ip", "-4", "addr", "show"],
@@ -2616,6 +2682,14 @@ class NetworkUtils:
                 if ip.startswith('127.'):
                     continue
                 prefix = ".".join(ip.split('.')[:-1]) + "."
+                ifname = parts[-1].split(':')[0]          # the last token is the interface / label (eth0, eth0:1, cni0)
+                if not include_virtual and NetworkUtils._VIRTUAL_IF.match(ifname):
+                    key = (prefix, ifname)
+                    if key not in NetworkUtils._VIRTUAL_IF_LOGGED:
+                        NetworkUtils._VIRTUAL_IF_LOGGED.add(key)
+                        logger.info(f"Local prefix {prefix}0/24 on {ifname} is a container/VM bridge - "
+                                    f"not scanned for cameras (PTZ_SCAN_VIRTUAL=1 to include it)")
+                    continue
                 if prefix not in prefixes:
                     prefixes.append(prefix)
         except Exception as e:
@@ -2782,28 +2856,77 @@ class NetworkUtils:
         return changed
 
     @staticmethod
-    def ping_host(ip: str, timeout: float = 1.0) -> bool:
+    def _ping_status(ip: str, timeout: float = 1.0):
+        """[v9.0.110 S34-ping] ('ok' | 'noreply' | 'error', message). 'noreply' = the host stayed silent, 'error' = ping
+        itself could not do its job (not installed, no permission for raw sockets, network unreachable, ...). The two
+        used to be the same False, so a broken ping looked exactly like an empty network."""
         if not shutil.which('ping'):
-            return False
-        
+            return "error", "ping is not installed"
+
         wait_sec = str(max(1, round(timeout)))
-        
+
         try:
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 ["ping", "-c", "2", "-W", wait_sec, ip],
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=timeout + 1.5
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
             )
-            return result.returncode == 0
-        except (subprocess.TimeoutExpired, OSError):
-            return False
+            try:
+                _, err = proc.communicate(timeout=timeout + 1.5)
+            except subprocess.TimeoutExpired:
+                # no second communicate() here: on Python 3.6 it waits for pipes that a child of ping might still hold
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+                return "noreply", ""
+            if proc.returncode == 0:
+                return "ok", ""
+            # "Destination Host Unreachable" and friends go to stdout; stderr is used for real failures
+            err = (err or "").strip()
+            if err:
+                return "error", "%s (exit %d)" % (err.splitlines()[0][:90], proc.returncode)
+            return "noreply", ""
+        except OSError as e:
+            return "error", str(e)[:90]
+
+    @staticmethod
+    def ping_host(ip: str, timeout: float = 1.0) -> bool:
+        return NetworkUtils._ping_status(ip, timeout)[0] == "ok"
     
+    @staticmethod
+    def _tcp_alive(ip: str, ports, timeout: float = 0.5, strict: bool = False) -> bool:
+        """[v9.0.110 S35-scan] liveness without ICMP. An accepted connection AND a refusal (RST) both prove the host is
+        up; only silence or 'unreachable' means no. strict=True: only an OPEN port counts (something really listens)."""
+        import errno
+        for port in ports:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    s.settimeout(timeout)
+                    rc = s.connect_ex((ip, int(port)))
+                finally:
+                    s.close()
+            except Exception:
+                continue
+            if rc == 0 or (not strict and rc == errno.ECONNREFUSED):
+                return True
+        return False
+
     @staticmethod
     def scan_subnet(prefix: str, max_workers: int = 20,
                     progress_cb=None) -> List[str]:
         active = []
         total = 254
+        counts = {"ok": 0, "noreply": 0, "error": 0}
+        first_error = ""
+        t_start = time.time()
 
         logger.info(f"Starting subnet scan {prefix}0/24")
         if progress_cb:
@@ -2813,11 +2936,15 @@ class NetworkUtils:
             futures = {}
             for i in range(1, 255):
                 ip = f"{prefix}{i}"
-                futures[executor.submit(NetworkUtils.ping_host, ip, 1.0)] = ip
+                futures[executor.submit(NetworkUtils._ping_status, ip, 1.0)] = ip
 
             for i, future in enumerate(as_completed(futures), 1):
                 ip = futures[future]
-                if future.result():
+                state, msg = future.result()
+                counts[state] += 1
+                if state == "error" and not first_error:
+                    first_error = msg
+                if state == "ok":
                     active.append(ip)
                     logger.debug(f"Active host: {ip}")
 
@@ -2828,7 +2955,40 @@ class NetworkUtils:
                     bar = '█' * filled + '░' * (bar_len - filled)
                     progress_cb(pct, i, total, f"[{bar}] {pct}%  {prefix}0/24")
 
-        logger.info(f"Found {len(active)} active hosts")
+        # ICMP is not the only sign of life: it can be filtered, or ping may not be allowed to run at all
+        extra = []
+        try:
+            if counts["error"] >= 0.9 * total:
+                logger.warning(f"Subnet scan {prefix}0/24: ping is unusable here ({first_error}) - "
+                               f"falling back to TCP probes on ports 554/80")
+                with ThreadPoolExecutor(max_workers=64) as ex:
+                    tcp = {ex.submit(NetworkUtils._tcp_alive, f"{prefix}{i}", (554, 80), 0.5): f"{prefix}{i}"
+                           for i in range(1, 255)}
+                    for f in as_completed(tcp):
+                        if f.result() and tcp[f] not in active:
+                            extra.append(tcp[f])
+            else:
+                # hosts that answered ARP while we probed (real MAC in the neighbour table) but not ICMP
+                neigh = [ip for ip in CameraIdentity.arp_table() if ip.startswith(prefix) and ip not in active]
+                if neigh:
+                    ports = (554, 80, 8899, 37777, 8000, 8080, 443, 22)
+                    with ThreadPoolExecutor(max_workers=16) as ex:
+                        tcp = {ex.submit(NetworkUtils._tcp_alive, ip, ports, 0.5): ip for ip in neigh}
+                        for f in as_completed(tcp):
+                            if f.result():
+                                extra.append(tcp[f])
+        except Exception as e:
+            logger.debug(f"scan_subnet {prefix}0/24: ARP/TCP fallback failed: {e}")
+        active = sorted(set(active) | set(extra), key=lambda x: tuple(int(p) for p in x.split('.')))
+
+        summary = (f"Found {len(active)} active hosts in {time.time() - t_start:.1f}s (ICMP: {counts['ok']} replied, "
+                   f"{counts['noreply']} silent, {counts['error']} ping errors"
+                   + (f": {first_error}" if first_error else "")
+                   + (f"; +{len(extra)} found via ARP/TCP" if extra else "") + ")")
+        if active:
+            logger.info(summary)
+        else:
+            logger.warning(summary + " - nothing answered on " + f"{prefix}0/24")
         return active
     
     @staticmethod
@@ -7138,6 +7298,7 @@ class PTZMasterApp:
             self._sync_network(self.config.cameras[0])
         # Fill in the ONVIF serial for cameras that do not have one yet, in the background, so
         # the auto-check and the batch tools work even if the user never switches to them in the UI.
+        self._log_network_context()      # [v9.0.110 S37-netctx-call]
         self._learn_all_identities_async()
         
         if self.restore_mode and self.config.session_state:
@@ -11012,6 +11173,46 @@ class PTZMasterApp:
         t.start()
         logger.info(f"Auto-check IP timer started (every {interval}s)")
 
+    def _log_network_context(self):
+        """[v9.0.110 S37-netctx] one line about the networks this host is on, and a WARNING for every camera whose stored
+        address is neither on one of them nor answering. Without this the program only showed the symptoms (players
+        that hang for 40 s, scans that find nothing). Runs in a background thread and only writes the log."""
+        def worker():
+            try:
+                prefixes = NetworkUtils.get_local_prefixes()
+                logger.info("Network context: local /24 prefixes: " +
+                            (", ".join(p + "0/24" for p in prefixes) if prefixes else "none"))
+                cams = [c for c in self.config.cameras
+                        if c.type not in (CameraType.V4L2, CameraType.FILE, CameraType.SCANNER)
+                        and c.ip and c.ip.count('.') == 3]
+                off = [c for c in cams if not any(c.ip.startswith(p) for p in prefixes)]
+                if not prefixes or not off:
+                    return
+                used = set(c.ip for c in cams)
+                for cam in off:
+                    ports = [p for p in (getattr(cam.ports, "rtsp", 554), getattr(cam.ports, "onvif", 80), 554, 80) if p]
+                    if NetworkUtils._tcp_alive(cam.ip, ports, 0.8, strict=True):
+                        logger.info(f"Network context: {cam.name} ({cam.ip}) is outside the local subnets but answers "
+                                    f"(routed network)")
+                        continue
+                    logger.warning(f"Network context: {cam.name} ({cam.ip}) is not on a local subnet "
+                                   f"[{', '.join(p + '0/24' for p in prefixes)}] and does not answer - "
+                                   f"the camera network may have changed")
+                    host = cam.ip.rsplit('.', 1)[1]
+                    for p in prefixes:
+                        cand = p + host
+                        if cand in used:
+                            continue
+                        if NetworkUtils._tcp_alive(cand, ports, 0.8, strict=True):
+                            logger.info(f"Network context: {cam.name}: a host with the same number answers at {cand} "
+                                        f"(open stream/ONVIF port). Identity NOT verified - if it is the camera, set "
+                                        f"its IP (key i)")
+            except Exception as e:
+                logger.debug(f"_log_network_context: {e}")
+
+        threading.Thread(target=worker, name="net-context", daemon=True).start()
+
+    # [v9.0.110 S37-netctx-def]
     def _learn_all_identities_async(self):
         """Read the ONVIF serial for every camera that does not have one yet (background).
         Serial-less cameras cannot be found by identity, so without this they silently fall back
